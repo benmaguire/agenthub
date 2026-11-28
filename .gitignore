@@ -6,7 +6,7 @@ venv/
 .env
 
 # Agent runtime data (rewritten on every run)
-model_store.json
+#model_store.json
 *.tmp
 
 # Generated reports
