@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Agent runtime data (rewritten on every run)
+model_store.json
+*.tmp
+
+# Generated reports
+*_report*.html
+*_report*.md
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
