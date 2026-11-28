@@ -10,7 +10,7 @@ model_store.json
 *.tmp
 
 # Generated reports
-*_report*.html
+#*_report*.html
 *_report*.md
 
 # OS / editor
