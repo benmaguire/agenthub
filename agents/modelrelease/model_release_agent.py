@@ -21,7 +21,16 @@ Modes:
     rankings  No model calls. Print per-category rankings computed from the store.
 
 Each model gets a category, evidence-backed strengths ("performs well in"),
-published leaderboard positions, and a computed rank within its category.
+published leaderboard positions, and a family/version so releases of the same
+line (Claude Opus 5 -> 5.5) can be compared. Benchmark results, leaderboard
+positions and sentiment keep a dated history, so reports can show what changed.
+
+Rankings are per capability (coding, agentic, reasoning, ...) and use only
+independent results: two models are compared only on the same benchmark run the
+same way, or the same leaderboard. Developer-reported scores are shown as
+unverified claims and never move a rank; models without enough independent
+evidence are listed as unranked rather than as leaders. Stores written by older
+versions of this script are upgraded on load (no model calls).
 
 Typical schedule:
     # one-off backfill: last 12 months, researched in 3-month chunks
@@ -94,6 +103,10 @@ Category = Literal[
     "image_generation", "video_generation", "audio_speech", "embedding_retrieval",
     "science_specialised", "robotics_world_model", "other",
 ]
+Capability = Literal[
+    "coding", "agentic", "reasoning", "math", "knowledge", "multimodal", "chat", "general",
+    "long_context", "retrieval", "security", "efficiency", "image", "video", "speech", "other",
+]
 
 # --------------------------------------------------------------------------- #
 # Schema
@@ -102,6 +115,17 @@ Category = Literal[
 
 class Benchmark(BaseModel):
     name: str = Field(description="Benchmark name and variant, e.g. 'SWE-bench Verified'")
+    benchmark_id: str | None = Field(
+        default=None,
+        description="Canonical lowercase id: name and version only, no harness or model notes, e.g. "
+        "'swe-bench-verified', 'swe-bench-pro', 'terminal-bench-2.1', 'gpqa-diamond'",
+    )
+    setup: str | None = Field(
+        default=None,
+        description="How it was run, if not the benchmark's standard setup: harness, scaffold, tools, "
+        "thinking mode, sub-variant, e.g. 'poolside harness, thinking'. None when standard.",
+    )
+    capability: Capability | None = Field(default=None, description="What the benchmark measures")
     score: float
     unit: str = Field(default="%", description="'%', 'Elo', 'tokens/s', ...")
     higher_is_better: bool = Field(default=True, description="False for error rates, latency, cost")
@@ -120,6 +144,7 @@ class LeaderboardRank(BaseModel):
     out_of: int | None = Field(default=None, description="Entries on the board, if shown")
     score: float | None = Field(default=None, description="Board score (e.g. Elo), if shown")
     as_of: date | None = Field(default=None, description="Date the board showed this rank")
+    capability: Capability | None = Field(default=None, description="What this board/track measures")
     source_url: HttpUrl
 
 
@@ -144,6 +169,13 @@ class Sentiment(BaseModel):
 class ModelRelease(BaseModel):
     name: str
     developer: str
+    family: str | None = Field(
+        default=None, description="Product line without version, e.g. 'Claude Opus', 'GPT', 'Gemini', 'Qwen'"
+    )
+    version: str | None = Field(default=None, description="Version number only, e.g. '5.5', '4', '3.6'")
+    variant: str | None = Field(
+        default=None, description="Tier or size after the version, e.g. 'Flash', 'Pro', '27B'. None if none."
+    )
     openness: Literal["open_source", "open_weights", "proprietary"] = Field(
         description="open_source = OSI-style licence (Apache-2.0, MIT); open_weights = downloadable "
         "but restricted licence; proprietary = API/product only"
@@ -226,6 +258,9 @@ class ResearchRequest(BaseModel):
     stale_days: int = Field(default=0, ge=0, description="refresh: skip models updated more recently than this")
     batch_size: int = Field(default=5, ge=1, le=20, description="refresh: models per agent run")
     include_ideas: bool = Field(default=True, description="full/discover: propose new model ideas")
+    changes_days: int = Field(
+        default=30, ge=0, le=3650, description="report: list changes recorded in the last N days"
+    )
     report: bool = Field(
         default=False, description="Also return a report that lays the data out in tables"
     )
@@ -246,16 +281,40 @@ class Usage(BaseModel):
 
 
 class RankEntry(BaseModel):
-    """A model's computed position among tracked models in its category."""
+    """A model's position among tracked models for one capability, from independent evidence only."""
 
     name: str
     developer: str
-    rank: int | None = Field(description="None if it shares no benchmark with another model in the category")
-    composite: float | None = Field(description="0-100: mean percentile across shared benchmarks")
-    benchmarks_compared: int
-    self_reported_share: float = Field(description="Fraction of the compared scores published by the developer")
-    best_leaderboard: str | None = None
+    family: str | None = None
+    version: str | None = None
+    rank: int | None = Field(description="Set only when status is 'ranked'")
+    status: Literal["ranked", "unverified", "insufficient"] = Field(
+        description="ranked = enough independent evidence; unverified = only developer-reported "
+        "comparisons; insufficient = too little evidence either way"
+    )
+    confidence: Literal["high", "medium", "low"] | None = None
+    win_rate: float | None = Field(
+        default=None, description="0-100: share of independent head-to-head comparisons won"
+    )
+    matchups: float = Field(default=0, description="Independent comparisons (leaderboard ones count double)")
+    evidence: list[str] = Field(default_factory=list, description="The independent results behind the rank")
+    claimed_wins: int = 0
+    claimed_matchups: int = Field(default=0, description="Comparisons that rest on developer-reported scores")
+    sentiment: str | None = None
+    flags: list[str] = Field(default_factory=list)
     strengths: list[str] = Field(default_factory=list)
+
+
+class ChangeEntry(BaseModel):
+    """One recorded change to a tracked model."""
+
+    on: date
+    model: str
+    kind: Literal["new result", "revised result", "new listing", "rank moved", "sentiment"]
+    item: str
+    before: str | None = None
+    after: str
+    direction: Literal["better", "worse", "same"] | None = None
 
 
 class RunSummary(BaseModel):
@@ -266,12 +325,15 @@ class RunSummary(BaseModel):
     updated_models: list[str] = Field(default_factory=list)
     releases: list[ModelRelease] = Field(default_factory=list, description="Records touched by this run")
     rankings: dict[str, list[RankEntry]] = Field(
-        default_factory=dict, description="Per category, across the whole store"
+        default_factory=dict, description="Per capability (coding, agentic, ...), across the whole store"
     )
     ideas: list[ModelIdea] = Field(default_factory=list)
     overview: list[str] = Field(default_factory=list)
     caveats: list[str] = Field(default_factory=list)
     usage: Usage = Field(default_factory=Usage)
+    changes: list[ChangeEntry] = Field(
+        default_factory=list, description="Recorded changes to in-scope models in the last changes_days days"
+    )
     report_content: str | None = Field(
         default=None, description="Table report in request.report_format, if request.report was set"
     )
@@ -287,6 +349,30 @@ class SentimentPoint(BaseModel):
     score: float
     label: str
     sample_size: int
+    seeded: bool = False
+
+
+class BenchmarkPoint(BaseModel):
+    on: date
+    benchmark_id: str
+    name: str
+    setup: str | None = None
+    score: float
+    unit: str = "%"
+    higher_is_better: bool = True
+    self_reported: bool
+    source_url: HttpUrl | None = None
+    seeded: bool = Field(default=False, description="Backfilled from data that predates history tracking")
+
+
+class RankPoint(BaseModel):
+    on: date
+    leaderboard: str
+    track: str
+    rank: int
+    out_of: int | None = None
+    score: float | None = None
+    seeded: bool = False
 
 
 class StoredModel(BaseModel):
@@ -294,19 +380,171 @@ class StoredModel(BaseModel):
     first_seen: date
     updated: dict[str, date] = Field(default_factory=dict, description="field name -> last update")
     sentiment_history: list[SentimentPoint] = Field(default_factory=list)
+    benchmark_history: list[BenchmarkPoint] = Field(default_factory=list)
+    rank_history: list[RankPoint] = Field(default_factory=list)
 
 
 def model_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
 
+# --------------------------------------------------------------------------- #
+# Normalisation: canonical benchmark ids, capabilities and model identity.
+# Used to backfill old store records and to tidy what the agents return.
+# --------------------------------------------------------------------------- #
+
+_NEUTRAL_SETUPS = {"", "public", "standard", "default", "official", "full"}
+
+_CAPABILITY_RULES: list[tuple[Capability, str]] = [  # first match wins; text is hyphen-separated
+    ("security", r"cyber|exploit|\bcwe|security|\bctf"),
+    ("efficiency", r"speed|latency|throughput|cost|tokens-per"),
+    ("coding", r"swe|terminal-bench|livecodebench|humaneval|mbpp|aider|codeforces|frontiercode|scicode|"
+               r"bigcodebench|webdev|vibe|code|programming|cursorbench"),
+    ("agentic", r"\btau|osworld|browsecomp|gaia|webarena|\bmcp|toolathlon|vending|agent|computer-use|gdpval|"
+                r"automationbench|pinchbench|hermes"),
+    ("math", r"aime|hmmt|frontiermath|\bmath|\bimo\b|olympiad"),
+    ("reasoning", r"arc-agi|humanitys-last-exam|\bhle\b|gpqa|reasoning|simplebench"),
+    ("long_context", r"\blcr\b|ruler|long-context|needle|mrcr|loft"),
+    ("retrieval", r"mteb|beir|retrieval|rerank|embedding"),
+    ("knowledge", r"mmlu|simpleqa|knowledge|trivia|healthbench"),
+    ("multimodal", r"mmmu|vqa|chart|ocr|video-mme|vision|omni"),
+    ("image", r"text-to-image|image-edit|image|genai-bench|geneval"),
+    ("video", r"text-to-video|video"),
+    ("speech", r"tts|\basr\b|speech|voice|\bwer\b|transcri|audio"),
+    ("chat", r"\btext\b|chat|creative|style"),
+    ("general", r"intelligence-index|vals-index|arena|overall|\belo\b"),
+]
+
+
+def _norm_version_tokens(text: str) -> str:
+    text = re.sub(r"\bv(?=\d)", "", text)  # v2.0 -> 2.0
+    return re.sub(r"(\d+(?:\.\d+)*?)(?:\.0)+\b", r"\1", text)  # 2.0 -> 2, 4.10 stays
+
+
+def canonical_benchmark(name: str) -> tuple[str, str | None]:
+    """'Terminal-Bench 2.1 (poolside harness, thinking)' -> ('terminal-bench-2.1', 'poolside harness, thinking')."""
+    setups = [m.strip() for m in re.findall(r"\(([^)]*)\)", name)]
+    base = re.sub(r"\([^)]*\)", " ", name).lower().replace("'", "").replace("’", "")
+    base = _norm_version_tokens(base)
+    base = re.sub(r"terminal\s*-?\s*bench", "terminal-bench", base)
+    base = re.sub(r"\bswe\s*-?\s*bench", "swe-bench", base)
+    base = re.sub(r"\bswe\s*-?\s*pro\b", "swe-bench pro", base)
+    bid = re.sub(r"[^a-z0-9.]+", "-", base).strip("-.")
+    setup = ", ".join(x for x in setups if x.lower() not in _NEUTRAL_SETUPS) or None
+    return bid, setup
+
+
+def setup_key(setup: str | None) -> str:
+    s = " ".join((setup or "").lower().split())
+    return "" if s in _NEUTRAL_SETUPS else s
+
+
+def capability_of(text: str) -> Capability:
+    t = re.sub(r"[^a-z0-9.]+", "-", text.lower().replace("'", "").replace("’", ""))
+    for cap, pattern in _CAPABILITY_RULES:
+        if re.search(pattern, t):
+            return cap
+    return "other"
+
+
+_VERSION_RE = re.compile(
+    r"^(?P<fam>.*?)[\s\-.]*(?P<ver>(?:(?<=[\s\-])[A-Za-z](?=\d))?\d+(?:\.\d+)*)(?![\d.]*[A-Za-z])(?P<rest>.*)$"
+)
+_TIER_WORDS = {"large", "medium", "small", "mini", "nano", "pro", "flash", "lite", "max", "ultra", "plus", "base"}
+
+
+def parse_identity(name: str, developer: str = "") -> tuple[str, str | None, str | None]:
+    """'Claude Opus 5.5' -> ('Claude Opus', '5.5', None); 'Qwen3.6-27B (and ...)' -> ('Qwen', '3.6', '27B')."""
+    clean = " ".join(re.sub(r"\([^)]*\)", " ", name).split())
+    m = _VERSION_RE.match(clean)
+    if not m or not m["fam"].strip(" -."):
+        return clean, None, None
+    family = m["fam"].strip(" -.")
+    # 'NVIDIA Nemotron' -> 'Nemotron', but keep 'Mistral Large' and 'MiniMax' as they are.
+    dev = developer.split()[0] if developer.split() else ""
+    rest = family[len(dev):].strip() if dev and family.lower().startswith(dev.lower() + " ") else ""
+    if rest and len(rest) >= 4 and rest.split()[0].lower() not in _TIER_WORDS:
+        family = rest
+    version = re.sub(r"(?:\.0)+$", "", m["ver"])
+    variant = m["rest"].strip(" -/") or None
+    return family, version, variant
+
+
+def version_key(version: str | None) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", version or "")) or (-1,)
+
+
+def family_key(r: ModelRelease) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (r.family or r.name).lower())
+
+
+def normalise_benchmarks(bs: list[Benchmark]) -> None:
+    for b in bs:
+        bid, setup = canonical_benchmark(b.name)
+        b.benchmark_id = b.benchmark_id or bid
+        if b.setup is None:
+            b.setup = setup
+        if b.capability in (None, "other"):
+            b.capability = capability_of(f"{b.benchmark_id} {b.name}")
+
+
+def normalise_ranks(rs: list[LeaderboardRank]) -> None:
+    for lr in rs:
+        if lr.capability in (None, "other"):
+            lr.capability = capability_of(f"{lr.leaderboard} {lr.track}")
+
+
+def normalise_release(r: ModelRelease) -> ModelRelease:
+    """Fill identity, canonical benchmark ids and capabilities where the source left them empty."""
+    if r.family is None:
+        r.family, r.version, r.variant = parse_identity(r.name, r.developer)
+    normalise_benchmarks(r.benchmarks)
+    normalise_ranks(r.leaderboard_ranks)
+    return r
+
+
+def _bkey(b: Benchmark | BenchmarkPoint) -> tuple[str, str, bool]:
+    return (b.benchmark_id or canonical_benchmark(b.name)[0], setup_key(b.setup), b.self_reported)
+
+
+def _rkey(r: LeaderboardRank | RankPoint) -> tuple[str, str]:
+    return (r.leaderboard.lower().strip(), r.track.lower().strip())
+
+
+def _fmt_score(score: float, unit: str) -> str:
+    return f"{score:g}{unit if unit in ('', '%') else ' ' + unit}"
+
+
+def _better(new: float, old: float, higher_is_better: bool) -> Literal["better", "worse", "same"]:
+    if new == old:
+        return "same"
+    return "better" if (new > old) == higher_is_better else "worse"
+
+
+def sentiment_text(s: Sentiment | None) -> str | None:
+    if not s:
+        return None
+    weak = " - few samples" if s.sample_size < 5 or s.confidence < 0.4 else ""
+    return f"{_pretty(s.label)} {s.score:+.2f} (n={s.sample_size}{weak})"
+
+
+def _pretty(v: str) -> str:
+    return v.replace("_", " ")
+
+
+STORE_SCHEMA = 2
+
+
 class Store(BaseModel):
+    schema_version: int = 1
     models: dict[str, StoredModel] = Field(default_factory=dict)
     ideas: list[ModelIdea] = Field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path) -> Store:
-        return cls.model_validate_json(path.read_text()) if path.exists() else cls()
+        store = cls.model_validate_json(path.read_text()) if path.exists() else cls()
+        store.migrate()
+        return store
 
     def save(self, path: Path) -> None:
         # Write-then-rename so a crash mid-write can't corrupt the store.
@@ -315,36 +553,91 @@ class Store(BaseModel):
             f.write(self.model_dump_json(indent=2))
         os.replace(tmp, path)
 
+    def migrate(self) -> None:
+        """Bring records from older versions of this script up to date. Idempotent; no model calls."""
+        upgrading = self.schema_version < 2
+        for sm in self.models.values():
+            normalise_release(sm.release)
+            if upgrading:
+                for p in sm.sentiment_history:
+                    p.seeded = True  # recorded before change tracking: a baseline, not a change
+            if not sm.benchmark_history and sm.release.benchmarks:
+                self._record_benchmarks(sm, sm.release.benchmarks, sm.updated.get("benchmarks", sm.first_seen), True)
+            if not sm.rank_history and sm.release.leaderboard_ranks:
+                self._record_ranks(sm, sm.release.leaderboard_ranks, sm.updated.get("rankings", sm.first_seen), True)
+        self.schema_version = STORE_SCHEMA
+
+    # -- history ------------------------------------------------------------ #
+
     def _record_sentiment(self, sm: StoredModel, s: Sentiment, today: date) -> None:
         sm.sentiment_history.append(
             SentimentPoint(on=today, score=s.score, label=s.label, sample_size=s.sample_size)
         )
         sm.updated["sentiment"] = today
 
+    def _record_benchmarks(self, sm: StoredModel, bs: list[Benchmark], on: date, seeded: bool = False) -> None:
+        """Append a point for each result that is new or whose score changed."""
+        last = {_bkey(p): p for p in sm.benchmark_history}
+        for b in bs:
+            prev = last.get(_bkey(b))
+            if prev is None or prev.score != b.score:
+                sm.benchmark_history.append(BenchmarkPoint(
+                    on=on, benchmark_id=_bkey(b)[0], name=b.name, setup=b.setup, score=b.score, unit=b.unit,
+                    higher_is_better=b.higher_is_better, self_reported=b.self_reported,
+                    source_url=b.source_url, seeded=seeded,
+                ))
+
+    def _record_ranks(self, sm: StoredModel, rs: list[LeaderboardRank], on: date, seeded: bool = False) -> None:
+        last = {_rkey(p): p for p in sm.rank_history}
+        for r in rs:
+            prev = last.get(_rkey(r))
+            if prev is None or (prev.rank, prev.score) != (r.rank, r.score):
+                sm.rank_history.append(RankPoint(
+                    on=r.as_of or on, leaderboard=r.leaderboard, track=r.track, rank=r.rank,
+                    out_of=r.out_of, score=r.score, seeded=seeded,
+                ))
+
+    @staticmethod
+    def _merge_benchmarks(old: list[Benchmark], new: list[Benchmark]) -> list[Benchmark]:
+        merged = {_bkey(b): b for b in old}
+        merged.update({_bkey(b): b for b in new})
+        return list(merged.values())
+
+    @staticmethod
+    def _merge_ranks(old: list[LeaderboardRank], new: list[LeaderboardRank]) -> list[LeaderboardRank]:
+        # A leaderboard position is a snapshot: the new one replaces the old for that board.
+        merged = {_rkey(r): r for r in old}
+        merged.update({_rkey(r): r for r in new})
+        return list(merged.values())
+
+    # -- writes ------------------------------------------------------------- #
+
     def upsert(self, release: ModelRelease, today: date) -> bool:
         """Insert or replace a full record. Returns True if the model is new."""
+        normalise_release(release)
         key = model_key(release.name)
         existing = self.models.get(key)
         sm = existing or StoredModel(release=release, first_seen=today)
         if existing:
             # Don't let a thinner re-research wipe data we already hold.
+            old = existing.release
             if release.sentiment is None:
-                release.sentiment = existing.release.sentiment
-            if not release.benchmarks:
-                release.benchmarks = existing.release.benchmarks
-            if not release.leaderboard_ranks:
-                release.leaderboard_ranks = existing.release.leaderboard_ranks
+                release.sentiment = old.sentiment
+            release.benchmarks = self._merge_benchmarks(old.benchmarks, release.benchmarks)
+            release.leaderboard_ranks = self._merge_ranks(old.leaderboard_ranks, release.leaderboard_ranks)
             if not release.strengths:
-                release.strengths = existing.release.strengths
+                release.strengths = old.strengths
             if release.category == "other":
-                release.category = existing.release.category
+                release.category = old.category
             sm.release = release
         sm.updated["full"] = today
         if release.benchmarks:
+            self._record_benchmarks(sm, release.benchmarks, today)
             sm.updated["benchmarks"] = today
         if release.leaderboard_ranks:
+            self._record_ranks(sm, release.leaderboard_ranks, today)
             sm.updated["rankings"] = today
-        if release.sentiment:
+        if release.sentiment and (existing is None or release.sentiment is not existing.release.sentiment):
             self._record_sentiment(sm, release.sentiment, today)
         self.models[key] = sm
         return existing is None
@@ -355,64 +648,189 @@ class Store(BaseModel):
             sm.release.sentiment = update.sentiment
             self._record_sentiment(sm, update.sentiment, today)
         if update.benchmarks is not None:
-            merged = {b.name.lower(): b for b in sm.release.benchmarks}
-            merged.update({b.name.lower(): b for b in update.benchmarks})
-            sm.release.benchmarks = list(merged.values())
+            normalise_benchmarks(update.benchmarks)
+            sm.release.benchmarks = self._merge_benchmarks(sm.release.benchmarks, update.benchmarks)
+            self._record_benchmarks(sm, update.benchmarks, today)
             sm.updated["benchmarks"] = today
         if update.leaderboard_ranks is not None:
-            # A leaderboard position is a snapshot: the new one replaces the old for that board.
-            merged_r = {(r.leaderboard.lower(), r.track.lower()): r for r in sm.release.leaderboard_ranks}
-            merged_r.update({(r.leaderboard.lower(), r.track.lower()): r for r in update.leaderboard_ranks})
-            sm.release.leaderboard_ranks = list(merged_r.values())
+            normalise_ranks(update.leaderboard_ranks)
+            sm.release.leaderboard_ranks = self._merge_ranks(sm.release.leaderboard_ranks, update.leaderboard_ranks)
+            self._record_ranks(sm, update.leaderboard_ranks, today)
             sm.updated["rankings"] = today
 
-    def rankings(self) -> dict[str, list[RankEntry]]:
-        """Rank tracked models within each category. Computed locally; costs no tokens.
+    # -- derived views (computed locally; no tokens) ------------------------ #
 
-        Scores from different benchmarks can't be compared, so each benchmark that
-        two or more models in a category share is ranked on its own, and a model's
-        composite is its mean percentile across those. Models sharing no benchmark
-        with a peer are listed unranked.
-        """
-        out: dict[str, list[RankEntry]] = {}
-        by_cat: dict[str, list[ModelRelease]] = {}
-        for sm in self.models.values():
-            by_cat.setdefault(sm.release.category, []).append(sm.release)
-        for cat, rels in sorted(by_cat.items()):
-            boards: dict[str, list[tuple[str, Benchmark]]] = {}
-            for r in rels:
-                for b in r.benchmarks:
-                    boards.setdefault(re.sub(r"\W+", "", b.name.lower()), []).append((r.name, b))
-            pct: dict[str, list[tuple[float, bool]]] = {r.name: [] for r in rels}
-            for rows in boards.values():
-                if len({n for n, _ in rows}) < 2:
-                    continue
-                rows.sort(key=lambda x: x[1].score, reverse=rows[0][1].higher_is_better)
-                for i, (name, b) in enumerate(rows):
-                    pct[name].append((1 - i / (len(rows) - 1), b.self_reported))
-            entries = []
-            for r in rels:
-                p = pct[r.name]
-                best = min(r.leaderboard_ranks, key=lambda x: x.rank, default=None)
-                entries.append(RankEntry(
-                    name=r.name,
-                    developer=r.developer,
-                    rank=None,
-                    composite=round(100 * sum(v for v, _ in p) / len(p), 1) if p else None,
-                    benchmarks_compared=len(p),
-                    self_reported_share=round(sum(sr for _, sr in p) / len(p), 2) if p else 0.0,
-                    best_leaderboard=f"#{best.rank} {best.leaderboard} ({best.track})" if best else None,
-                    strengths=[x.feature for x in r.strengths],
-                ))
-            entries.sort(key=lambda e: (e.composite is None, -(e.composite or 0), -e.benchmarks_compared, e.name))
-            for i, e in enumerate(entries):
-                if e.composite is None:
-                    continue
-                # Equal composites share a rank (1, 1, 3).
-                tied = i > 0 and entries[i - 1].composite == e.composite
-                e.rank = entries[i - 1].rank if tied else i + 1
-            out[cat] = entries
+    def successors(self) -> dict[str, str]:
+        """key -> name of a newer released version in the same family and variant."""
+        lines: dict[tuple[str, str], list[tuple[str, ModelRelease]]] = {}
+        for k, sm in self.models.items():
+            r = sm.release
+            if r.version:
+                prefix = re.match(r"[A-Za-z]*", r.version)[0].lower()
+                lines.setdefault((family_key(r), prefix, (r.variant or "").lower()), []).append((k, r))
+        out: dict[str, str] = {}
+        for members in lines.values():
+            released = [(k, r) for k, r in members if r.status == "released"]
+            for k, r in members:
+                newer = [x for _, x in released if version_key(x.version) > version_key(r.version)]
+                if newer:
+                    out[k] = max(newer, key=lambda x: version_key(x.version)).name
         return out
+
+    def rankings(self) -> dict[str, list[RankEntry]]:
+        """Rank tracked models per capability from independent head-to-head comparisons.
+
+        Results are only compared when they are the same benchmark run the same way
+        (canonical id and setup). Each pair of models on a shared benchmark or
+        leaderboard is a matchup; a model's win rate is the share it won. Only
+        independent results count toward the rank (leaderboard matchups count
+        double). Developer-reported comparisons are shown as unverified claims.
+        A model needs at least 4 independent matchups to be ranked.
+        """
+        succ = self.successors()
+        groups: dict[Capability, dict[tuple, list[tuple[str, float, bool, bool, str]]]] = {}
+        for k, sm in self.models.items():
+            for b in sm.release.benchmarks:
+                cap = b.capability or "other"
+                g = ("bench", _bkey(b)[0], setup_key(b.setup), b.unit)
+                label = f"{b.name} {_fmt_score(b.score, b.unit)}"
+                groups.setdefault(cap, {}).setdefault(g, []).append(
+                    (k, b.score, b.higher_is_better, not b.self_reported, label))
+            for lr in sm.release.leaderboard_ranks:
+                cap = lr.capability or "other"
+                g = ("board", *_rkey(lr))
+                label = f"{lr.leaderboard} {lr.track} #{lr.rank}" + (f"/{lr.out_of}" if lr.out_of else "")
+                groups.setdefault(cap, {}).setdefault(g, []).append((k, float(lr.rank), False, True, label))
+
+        out: dict[str, list[RankEntry]] = {}
+        for cap in sorted(groups):
+            tally: dict[str, dict[str, Any]] = {}
+
+            def t(k: str) -> dict[str, Any]:
+                return tally.setdefault(k, {"w": 0.0, "n": 0.0, "groups": set(), "ev": [], "cw": 0, "cn": 0})
+
+            for g, rows in groups[cap].items():
+                weight = 2.0 if g[0] == "board" else 1.0
+                # one result per model per group: prefer independent
+                best: dict[str, tuple] = {}
+                for row in rows:
+                    if row[0] not in best or (row[3] and not best[row[0]][3]):
+                        best[row[0]] = row
+                rows = list(best.values())
+                for k, *_ in rows:
+                    t(k)
+                for i, a in enumerate(rows):
+                    for b in rows[i + 1:]:
+                        hib = a[2]
+                        res = 0.5 if a[1] == b[1] else 1.0 if (a[1] > b[1]) == hib else 0.0
+                        if a[3] and b[3]:
+                            for k, won in ((a[0], res), (b[0], 1 - res)):
+                                t(k)["w"] += weight * won
+                                t(k)["n"] += weight
+                                t(k)["groups"].add(g)
+                        else:
+                            for k, won in ((a[0], res), (b[0], 1 - res)):
+                                t(k)["cw"] += won
+                                t(k)["cn"] += 1
+                for k, _, _, indep, label in rows:
+                    if indep and t(k)["groups"] and g in t(k)["groups"]:
+                        t(k)["ev"].append(label)
+
+            entries: list[RankEntry] = []
+            for k, x in tally.items():
+                r = self.models[k].release
+                ranked = x["n"] >= 4
+                status = "ranked" if ranked else "unverified" if x["cn"] else "insufficient"
+                conf = None
+                if ranked:
+                    ng = len(x["groups"])
+                    conf = "high" if ng >= 3 and x["n"] >= 10 else "medium" if ng >= 2 or x["n"] >= 8 else "low"
+                win = round(100 * x["w"] / x["n"], 1) if x["n"] else None
+                claim = x["cw"] / x["cn"] if x["cn"] else None
+                flags = []
+                strong = (win is not None and win >= 60) or (claim is not None and claim >= 0.6)
+                if strong and r.sentiment and r.sentiment.score <= 0:
+                    flags.append(f"benchmarks look strong but reviews are {_pretty(r.sentiment.label)}")
+                if k in succ:
+                    flags.append(f"superseded by {succ[k]}")
+                if not ranked and x["cn"] and not x["n"]:
+                    flags.append("only developer-reported comparisons")
+                entries.append(RankEntry(
+                    name=r.name, developer=r.developer, family=r.family, version=r.version, rank=None,
+                    status=status, confidence=conf, win_rate=win, matchups=x["n"],
+                    evidence=sorted(set(x["ev"]))[:6], claimed_wins=round(x["cw"]), claimed_matchups=x["cn"],
+                    sentiment=sentiment_text(r.sentiment), flags=flags,
+                    strengths=[s.feature for s in r.strengths],
+                ))
+            ranked_e = sorted((e for e in entries if e.status == "ranked"),
+                              key=lambda e: (-(e.win_rate or 0), -e.matchups, e.name))
+            prev: RankEntry | None = None
+            for i, e in enumerate(ranked_e):
+                e.rank = prev.rank if prev and prev.win_rate == e.win_rate else i + 1
+                prev = e
+            # Unranked models are listed alphabetically so their order implies nothing.
+            rest = sorted((e for e in entries if e.status != "ranked"), key=lambda e: (e.status, e.name.lower()))
+            if ranked_e or rest:
+                out[cap] = ranked_e + rest
+        return out
+
+    def changes(self, since: date) -> list[ChangeEntry]:
+        """Recorded changes on or after `since`, newest first. Backfilled points are not changes."""
+        out: list[ChangeEntry] = []
+        for sm in self.models.values():
+            name = sm.release.name
+            prev_b: dict[tuple, BenchmarkPoint] = {}
+            for p in sorted(sm.benchmark_history, key=lambda p: p.on):
+                before = prev_b.get(_bkey(p))
+                prev_b[_bkey(p)] = p
+                if p.seeded or p.on < since:
+                    continue
+                item = p.name + ("" if p.self_reported else " (independent)")
+                out.append(ChangeEntry(
+                    on=p.on, model=name, kind="revised result" if before else "new result", item=item,
+                    before=_fmt_score(before.score, before.unit) if before else None,
+                    after=_fmt_score(p.score, p.unit),
+                    direction=_better(p.score, before.score, p.higher_is_better) if before else None,
+                ))
+            prev_r: dict[tuple, RankPoint] = {}
+            for p in sorted(sm.rank_history, key=lambda p: p.on):
+                before_r = prev_r.get(_rkey(p))
+                prev_r[_rkey(p)] = p
+                if p.seeded or p.on < since:
+                    continue
+                fmt = lambda q: f"#{q.rank}" + (f"/{q.out_of}" if q.out_of else "")  # noqa: E731
+                out.append(ChangeEntry(
+                    on=p.on, model=name, kind="rank moved" if before_r else "new listing",
+                    item=f"{p.leaderboard} ({p.track})", before=fmt(before_r) if before_r else None,
+                    after=fmt(p), direction=_better(p.rank, before_r.rank, False) if before_r else None,
+                ))
+            hist = sorted(sm.sentiment_history, key=lambda p: p.on)
+            for i, p in enumerate(hist):
+                if p.seeded or p.on < since:
+                    continue
+                before_s = hist[i - 1] if i else None
+                if before_s and before_s.label == p.label and abs(before_s.score - p.score) < 0.1:
+                    continue
+                out.append(ChangeEntry(
+                    on=p.on, model=name, kind="sentiment", item=f"community sentiment (n={p.sample_size})",
+                    before=f"{_pretty(before_s.label)} {before_s.score:+.2f}" if before_s else None,
+                    after=f"{_pretty(p.label)} {p.score:+.2f}",
+                    direction=_better(p.score, before_s.score, True) if before_s else None,
+                ))
+        return sorted(out, key=lambda c: (c.on, c.model), reverse=True)
+
+    def families(self) -> dict[str, list[StoredModel]]:
+        """Product lines with two or more tracked versions, oldest version first."""
+        fams: dict[str, list[StoredModel]] = {}
+        for sm in self.models.values():
+            fams.setdefault(family_key(sm.release), []).append(sm)
+        return {
+            members[0].release.family or members[0].release.name: sorted(
+                members, key=lambda m: (version_key(m.release.version), m.release.release_date or date.min,
+                                        (m.release.variant or "").lower()))
+            for members in sorted(fams.values(), key=lambda ms: (ms[0].release.family or "").lower())
+            if len(members) >= 2 and any(m.release.version for m in members)
+        }
 
     def stale(self, fields: list[str], stale_days: int, names: list[str] | None, today: date) -> list[str]:
         """Keys due a refresh, least recently updated first."""
@@ -645,8 +1063,20 @@ unknown stays null. If sources conflict, prefer the primary source and note
 the conflict in caveats.
 
 Benchmarks: record only numbers you saw on a page, with its URL. Mark
-developer-published numbers as self_reported, and include independent results
-where they exist. Do not compare scores across different benchmark variants.
+developer-published numbers as self_reported. Rankings are built only from
+independent results, so actively look for them - third-party leaderboards and
+evaluators such as Artificial Analysis, the official SWE-bench and
+Terminal-Bench leaderboards, LMArena, Epoch AI, Vals.ai, Aider and
+LiveCodeBench - and record each as its own entry with self_reported false.
+For every result set benchmark_id (canonical name and version only, e.g.
+'swe-bench-verified', 'terminal-bench-2.1'), setup (any non-standard harness,
+scaffold, tool use or thinking mode, e.g. 'poolside harness, thinking'; null if
+standard) and capability. Results are only compared when id and setup match.
+
+Identity: set family (product line without version, e.g. 'Claude Opus',
+'GPT', 'Gemini'), version (e.g. '5.5') and variant (tier or size such as
+'Flash' or '27B', else null), consistently across releases of the same line,
+so versions can be tracked over time.
 
 Leaderboard ranks: record a position only as shown on the leaderboard's own
 page or a page quoting it, with the board, track, date seen and URL.
@@ -675,7 +1105,8 @@ Method:
    welcome, with status set accordingly.
 4. Category: pick the one category the model is primarily positioned for.
    A general chat model that also codes well is general_llm, with coding as
-   a strength.
+   a strength. (Rankings are per capability, from benchmark results, so a
+   general model's coding results still count toward the coding ranking.)
 5. Strengths: list the features it performs well in. Each needs evidence from
    this run - a benchmark result, a leaderboard position or an independent
    review. Marketing claims alone do not count; prefer independent evidence.
@@ -768,7 +1199,10 @@ def refresh_scope(ctx: RunContext[Deps]) -> str:
     if "benchmarks" in d.fields:
         out.append(
             "Benchmarks: return only results that are new or whose score changed versus the "
-            "'have' list in the prompt. Return an empty list if nothing is new."
+            "'have' list in the prompt. Return an empty list if nothing is new. Prioritise "
+            "independent evaluations: for any model with few or no independent results, search "
+            "third-party leaderboards and evaluators specifically and return what they publish, "
+            "with self_reported false. Fill benchmark_id, setup and capability for every result."
         )
     if "rankings" in d.fields:
         out.append(
@@ -873,8 +1307,12 @@ async def run_request(
                     r = store.models[k].release
                     line = f"- key={k} | {r.name} ({r.developer}) | {r.category}"
                     if "benchmarks" in req.fields:
-                        have = ", ".join(f"{b.name}={b.score:g}" for b in r.benchmarks) or "none"
-                        line += f" | have: {have}"
+                        have = ", ".join(
+                            f"{b.name}={b.score:g} [{'developer' if b.self_reported else 'independent'}]"
+                            for b in r.benchmarks
+                        ) or "none"
+                        n_ind = sum(not b.self_reported for b in r.benchmarks)
+                        line += f" | independent results held: {n_ind} | have: {have}"
                     lines.append(line)
                 result = await refresh_agent.run(
                     "Update these models:\n" + "\n".join(lines),
@@ -920,11 +1358,15 @@ async def run_request(
             await http.aclose()
     summary.releases = [store.models[k].release for k in touched]
     summary.rankings = store.rankings()
+    in_scope = (
+        [sm.release for sm in store.models.values()] if req.report_scope == "store" else summary.releases
+    )
+    names = {r.name for r in in_scope}
+    summary.changes = [
+        c for c in store.changes(today - timedelta(days=req.changes_days)) if c.model in names
+    ]
     if req.report:
-        releases = (
-            [sm.release for sm in store.models.values()] if req.report_scope == "store" else summary.releases
-        )
-        summary.report_content = render_report(summary, releases, req.report_format)
+        summary.report_content = render_report(summary, store, in_scope, req.report_format)
     return summary
 
 
@@ -1121,16 +1563,20 @@ def to_markdown(s: RunSummary) -> str:
             if x.criticism:
                 out.append("- Criticism: " + "; ".join(x.criticism))
         out.append("Sources: " + ", ".join(str(u) for u in r.source_urls))
-    if s.rankings:
-        out += ["", "## Rankings by category (all tracked models)",
-                "_Composite = mean percentile across benchmarks shared with other tracked models in the "
-                "category. It only compares models in the store, and mixes developer-reported scores._"]
-        for cat, entries in s.rankings.items():
-            out += ["", f"### {cat}", "| # | Model | Composite | Benchmarks | Best leaderboard | Performs well in |",
-                    "|---|---|---|---|---|---|"]
+    ranked = {cap: [e for e in es if e.status == "ranked"] for cap, es in s.rankings.items()}
+    if any(ranked.values()):
+        out += ["", "## Rankings by capability (all tracked models)",
+                "_From independent results only: win rate = share of head-to-head comparisons won on the same "
+                "benchmark and setup, or the same leaderboard. Use --report for unranked models, developer claims "
+                "and flags._"]
+        for cap, entries in ranked.items():
+            if not entries:
+                continue
+            out += ["", f"### {cap}", "| # | Model | Win rate | Comparisons | Confidence | Reviews | Flags |",
+                    "|---|---|---|---|---|---|---|"]
             out += [
-                f"| {e.rank or '-'} | {e.name} ({e.developer}) | {e.composite if e.composite is not None else '-'} | "
-                f"{e.benchmarks_compared} | {e.best_leaderboard or '-'} | {', '.join(e.strengths[:3]) or '-'} |"
+                f"| {e.rank} | {e.name} ({e.developer}) | {e.win_rate:g}% | {e.matchups:g} | {e.confidence} | "
+                f"{e.sentiment or '-'} | {'; '.join(e.flags) or '-'} |"
                 for e in entries
             ]
     if s.ideas:
@@ -1168,6 +1614,7 @@ class Section:
     note: str | None = None
     level: int = 2
     empty: str | None = None  # shown when there are no rows
+    footer: str | None = None  # shown after the table
 
 
 @dataclass
@@ -1177,10 +1624,6 @@ class Report:
     stats: list[tuple[str, Any]]
     sections: list[Section]
     caveats: list[str]
-
-
-def _pretty(v: str) -> str:
-    return v.replace("_", " ")
 
 
 def _when(r: ModelRelease) -> str | None:
@@ -1202,7 +1645,27 @@ _TONES = {
 }
 
 
-def build_report(s: RunSummary, releases: list[ModelRelease]) -> Report:
+_CAP_ORDER = ["coding", "agentic", "reasoning", "math", "general", "chat", "knowledge", "long_context",
+              "retrieval", "multimodal", "security", "efficiency", "image", "video", "speech", "other"]
+
+
+def _version_deltas(prev: ModelRelease, cur: ModelRelease) -> tuple[str | None, str | None]:
+    """Changes on results both versions share (same benchmark, setup and reporter)."""
+    old = {_bkey(b): b for b in prev.benchmarks}
+    parts, score = [], 0
+    for b in cur.benchmarks:
+        o = old.get(_bkey(b))
+        if not o or o.unit != b.unit:
+            continue
+        d = _better(b.score, o.score, b.higher_is_better)
+        score += {"better": 1, "worse": -1, "same": 0}[d]
+        parts.append(f"{b.name} {_fmt_score(o.score, o.unit)} → {_fmt_score(b.score, b.unit)} ({b.score - o.score:+g})")
+    if not parts:
+        return None, None
+    return "; ".join(parts[:4]), "good" if score > 0 else "bad" if score < 0 else "muted"
+
+
+def build_report(s: RunSummary, store: Store, releases: list[ModelRelease]) -> Report:
     """Collect the report's tables once, so every format shows the same data."""
     by_store = s.request.report_scope == "store"
     rs = sorted(releases, key=lambda r: (r.release_date or date.min, r.name), reverse=True)
@@ -1210,31 +1673,70 @@ def build_report(s: RunSummary, releases: list[ModelRelease]) -> Report:
     sec: list[Section] = []
 
     models = Section(f"Models ({len(rs)})", empty="No models in scope.", headers=[
-        "Model", "Developer", "Category", "Openness", "Status", "Released", "Params", "Context",
-        "Sentiment", "Performs well in"] + ([] if by_store else ["Run"]))
+        "Model", "Developer", "Family", "Version", "Category", "Openness", "Status", "Released", "Params",
+        "Context", "Sentiment", "Performs well in"] + ([] if by_store else ["Run"]))
     for r in rs:
-        row = [Cell(r.name), Cell(r.developer), Cell(_pretty(r.category), tone="tag"),
+        row = [Cell(r.name), Cell(r.developer), Cell(r.family),
+               Cell(" ".join(x for x in (r.version, r.variant) if x) or None, sort=".".join(map(str, version_key(r.version)))),
+               Cell(_pretty(r.category), tone="tag"),
                Cell(_pretty(r.openness), tone=_TONES[r.openness]), Cell(r.status, tone=_TONES[r.status]),
                Cell(_when(r), sort=r.release_date.isoformat() if r.release_date else ""), Cell(r.parameters),
                Cell(f"{r.context_window:,}" if r.context_window else None, sort=r.context_window or 0),
-               Cell(f"{_pretty(r.sentiment.label)} ({r.sentiment.score:+.2f})", tone=_sentiment_tone(r.sentiment.score),
-                    sort=r.sentiment.score) if r.sentiment else Cell(sort=-2),
+               Cell(sentiment_text(r.sentiment), tone=_sentiment_tone(r.sentiment.score), sort=r.sentiment.score)
+               if r.sentiment else Cell(sort=-2),
                Cell(", ".join(x.feature for x in r.strengths[:3]))]
         if not by_store:
             row.append(Cell("new", tone="info") if r.name in new else Cell("updated", tone="muted"))
         models.rows.append(row)
     sec.append(models)
 
+    if s.rankings:
+        sec.append(Section(
+            "Rankings by capability",
+            note="Across all tracked models, from independent results only. Two models are compared only on the "
+            "same benchmark run the same way (or the same leaderboard); win rate is the share of those "
+            "head-to-head comparisons a model won, with leaderboard comparisons counting double. A model needs "
+            "4+ independent comparisons to be ranked. Developer-reported comparisons are shown as unverified "
+            "claims and never affect the rank. Unranked models are listed alphabetically.",
+        ))
+        status_tone = {"ranked": "good", "unverified": "warn", "insufficient": "muted"}
+        for cap in sorted(s.rankings, key=lambda c: _CAP_ORDER.index(c) if c in _CAP_ORDER else 99):
+            entries = [e for e in s.rankings[cap] if e.status != "insufficient"]
+            thin = [e.name for e in s.rankings[cap] if e.status == "insufficient"]
+            n_ranked = sum(e.status == "ranked" for e in entries)
+            sec.append(Section(
+                f"{_pretty(cap).capitalize()}: {n_ranked} ranked, {len(entries) - n_ranked} unverified", level=3,
+                empty="No model has comparable results for this capability yet.",
+                footer=f"Also tested, but no comparable result from another model ({len(thin)}): "
+                       + ", ".join(thin) if thin else None,
+                headers=["#", "Model", "Status", "Win rate", "Developer claims", "Reviews", "Flags",
+                         "Independent comparisons", "Independent evidence"],
+                rows=[[Cell(e.rank, sort=e.rank if e.rank is not None else 10**6), Cell(e.name),
+                       Cell(f"{e.status}" + (f" · {e.confidence} confidence" if e.confidence else ""),
+                            tone=status_tone[e.status], sort={"ranked": 0, "unverified": 1, "insufficient": 2}[e.status]),
+                       Cell(f"{e.win_rate:g}%" if e.win_rate is not None and e.status == "ranked" else None,
+                            sort=e.win_rate if e.status == "ranked" and e.win_rate is not None else -1,
+                            meter=e.win_rate / 100 if e.status == "ranked" and e.win_rate is not None else None),
+                       Cell(f"won {e.claimed_wins} of {e.claimed_matchups} (unverified)" if e.claimed_matchups else None,
+                            sort=e.claimed_matchups),
+                       Cell(e.sentiment, tone=None),
+                       Cell("; ".join(e.flags), tone="bad" if any("reviews" in f for f in e.flags) else
+                            "muted" if e.flags else None),
+                       Cell(f"{e.matchups:g}" if e.matchups else None, sort=e.matchups),
+                       Cell("; ".join(e.evidence))]
+                      for e in entries]))
+
     bench = [(b, r) for r in rs for b in r.benchmarks]
     if bench:
-        bench.sort(key=lambda br: (br[0].name.lower(), -br[0].score if br[0].higher_is_better else br[0].score))
+        bench.sort(key=lambda br: (br[0].capability or "", br[0].benchmark_id or "", setup_key(br[0].setup),
+                                   -br[0].score if br[0].higher_is_better else br[0].score))
         sec.append(Section(
-            "Benchmarks", ["Benchmark", "Model", "Score", "Reported by", "Source"],
-            note="Sorted best-first within each benchmark. Scores from different sources may not be directly comparable.",
-            rows=[[Cell(b.name), Cell(r.name),
-                   Cell(f"{b.score:g}{b.unit if b.unit in ('', '%') else ' ' + b.unit}"
-                        + ("" if b.higher_is_better else " (lower is better)"), sort=b.score),
-                   Cell("developer", tone="warn") if b.self_reported else Cell("independent", tone="good"),
+            "Benchmarks", ["Capability", "Benchmark", "Setup", "Model", "Score", "Reported by", "Source"],
+            note="Grouped by benchmark and setup, best first. Only rows with the same benchmark and setup are "
+            "comparable. Developer-reported results are unverified.",
+            rows=[[Cell(_pretty(b.capability or "other"), tone="tag"), Cell(b.name), Cell(b.setup), Cell(r.name),
+                   Cell(_fmt_score(b.score, b.unit) + ("" if b.higher_is_better else " (lower is better)"), sort=b.score),
+                   Cell("developer (unverified)", tone="warn") if b.self_reported else Cell("independent", tone="good"),
                    Cell("link", url=str(b.source_url))] for b, r in bench]))
 
     boards = [(x, r) for r in rs for x in r.leaderboard_ranks]
@@ -1252,26 +1754,51 @@ def build_report(s: RunSummary, releases: list[ModelRelease]) -> Report:
     if senti:
         sec.append(Section(
             "Community sentiment", ["Model", "Label", "Score", "Confidence", "Samples", "Praise", "Criticism"],
+            note="Fewer than 5 samples or under 40% confidence is a weak signal.",
             rows=[[Cell(r.name), Cell(_pretty(x.label), tone=_sentiment_tone(x.score)),
                    Cell(f"{x.score:+.2f}", sort=x.score, meter=(x.score + 1) / 2),
                    Cell(f"{x.confidence:.0%}", sort=x.confidence, meter=x.confidence), Cell(x.sample_size, sort=x.sample_size),
                    Cell("; ".join(x.praise[:3])), Cell("; ".join(x.criticism[:3]))]
                   for r in senti if (x := r.sentiment)]))
 
-    if s.rankings:
-        sec.append(Section("Rankings by category", note="Across all tracked models. Composite = mean percentile "
-                           "across benchmarks shared with other tracked models in the category. It only compares "
-                           "models in the store, and mixes developer-reported scores."))
-        for cat, entries in s.rankings.items():
-            sec.append(Section(
-                _pretty(cat), level=3, headers=["#", "Model", "Developer", "Composite", "Benchmarks",
-                                                "Developer-reported", "Best leaderboard", "Performs well in"],
-                rows=[[Cell(e.rank, sort=e.rank if e.rank is not None else 10**6), Cell(e.name), Cell(e.developer),
-                       Cell(f"{e.composite:g}" if e.composite is not None else None, sort=e.composite if e.composite is not None else -1,
-                            meter=e.composite / 100 if e.composite is not None else None),
-                       Cell(e.benchmarks_compared, sort=e.benchmarks_compared),
-                       Cell(f"{e.self_reported_share:.0%}", sort=e.self_reported_share),
-                       Cell(e.best_leaderboard), Cell(", ".join(e.strengths[:3]))] for e in entries]))
+    in_scope = {family_key(r) for r in rs}
+    fams = {f: ms for f, ms in store.families().items() if family_key(ms[0].release) in in_scope}
+    if fams:
+        succ = store.successors()
+        key_of = {id(sm): k for k, sm in store.models.items()}
+        sec.append(Section(
+            "Model families", note="Tracked versions of each product line, oldest first. 'vs previous' compares "
+            "results both versions share (same benchmark, setup and reporter) with the previous version of the "
+            "same line (same variant), or the previous family member if there is none."))
+        for fam, members in fams.items():
+            rows = []
+            for i, sm in enumerate(members):
+                r = sm.release
+                prev = next((m.release for m in reversed(members[:i])
+                             if (m.release.variant or "").lower() == (r.variant or "").lower()), None)
+                prev = prev or (members[i - 1].release if i else None)
+                delta, tone = _version_deltas(prev, r) if prev else (None, None)
+                k = key_of[id(sm)]
+                rows.append([Cell(r.name), Cell(r.version, sort=".".join(map(str, version_key(r.version)))),
+                             Cell(r.variant), Cell(_when(r), sort=r.release_date.isoformat() if r.release_date else ""),
+                             Cell("superseded", tone="muted") if k in succ else Cell(r.status, tone=_TONES[r.status]),
+                             Cell(len(r.benchmarks), sort=len(r.benchmarks)),
+                             Cell(sentiment_text(r.sentiment), tone=_sentiment_tone(r.sentiment.score)
+                                  if r.sentiment else None),
+                             Cell(f"vs {prev.name}: {delta}" if delta else ("no shared results with previous"
+                                  if prev else None), tone=tone)])
+            sec.append(Section(fam, level=3, headers=["Model", "Version", "Variant", "Released", "Status", "Results",
+                                                      "Reviews", "vs previous"], rows=rows))
+
+    since = s.ran_on - timedelta(days=s.request.changes_days)
+    sec.append(Section(
+        f"Changes since {since}", ["Date", "Model", "Change", "What", "Before", "After"],
+        empty="No changes recorded in this period. History is tracked from the first run of this version "
+              "of the script; earlier data is the baseline.",
+        rows=[[Cell(c.on.isoformat()), Cell(c.model), Cell(c.kind, tone="info" if c.before is None else "tag"),
+               Cell(c.item), Cell(c.before),
+               Cell(c.after + {"better": " ▲", "worse": " ▼"}.get(c.direction or "", ""),
+                    tone={"better": "good", "worse": "bad"}.get(c.direction or ""))] for c in s.changes]))
 
     if s.ideas:
         sec.append(Section(
@@ -1284,8 +1811,10 @@ def build_report(s: RunSummary, releases: list[ModelRelease]) -> Report:
     stats: list[tuple[str, Any]] = [("Models", len(rs))]
     if not by_store:
         stats += [("New", len(s.new_models)), ("Updated", len(s.updated_models))]
-    stats += [("Benchmark results", len(bench)), ("Categories", len({r.category for r in rs})),
-              ("Model requests", s.usage.requests)]
+    stats += [("Independent results", sum(not b.self_reported for b, _ in bench)),
+              ("Developer-reported", sum(b.self_reported for b, _ in bench)),
+              ("Ranked (any capability)", len({e.name for es in s.rankings.values() for e in es if e.status == "ranked"})),
+              ("Changes", len(s.changes))]
     return Report(
         title=f"AI model release report - {s.ran_on}",
         subtitle=f"{summary_line(s)} Report covers {scope}.",
@@ -1312,6 +1841,8 @@ def report_markdown(rep: Report) -> str:
             out += ["| " + " | ".join(_md_cell(c) for c in row) + " |" for row in sc.rows]
         elif sc.empty:
             out += [sc.empty]
+        if sc.footer:
+            out += ["", f"_{sc.footer}_"]
     if rep.caveats:
         out += ["", "## Caveats"] + [f"- {' '.join(c.split())}" for c in rep.caveats]
     return "\n".join(out) + "\n"
@@ -1339,11 +1870,13 @@ nav a:hover{border-color:var(--accent);color:var(--accent)}
 section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;margin:0 0 20px;box-shadow:var(--shadow)}
 section.sub{margin:16px 0 0;padding:0;border:0;box-shadow:none;background:none}
 h2{margin:0 0 4px;font-size:18px;letter-spacing:-.01em}
-h3{margin:0 0 8px;font-size:15px;text-transform:capitalize}
+h3{margin:0 0 8px;font-size:15px}
 .note{margin:0 0 12px;color:var(--muted);font-size:13px}
 .scroll{overflow-x:auto;border:1px solid var(--line);border-radius:10px}
-table{border-collapse:collapse;width:100%;min-width:640px}
-th,td{padding:9px 12px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+table{border-collapse:collapse;width:max-content;min-width:100%}
+th,td{padding:9px 12px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line);max-width:340px}
+td:nth-child(-n+2){min-width:90px}
+.note.foot{margin:10px 0 0}
 tr:last-child td{border-bottom:0}
 th{background:var(--head);font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;
 white-space:nowrap;cursor:pointer;user-select:none;position:sticky;top:0}
@@ -1356,6 +1889,7 @@ td.num{font-variant-numeric:tabular-nums;white-space:nowrap}
 .dash{color:var(--muted)}
 a{color:var(--accent)}
 .b{display:inline-block;padding:1px 8px;border-radius:999px;font-size:12px;font-weight:500;white-space:nowrap}
+.b.long{white-space:normal;border-radius:8px;padding:3px 8px}
 .good{color:var(--good);background:var(--good-bg)}.warn{color:var(--warn);background:var(--warn-bg)}
 .bad{color:var(--bad);background:var(--bad-bg)}.info{color:var(--info);background:var(--info-bg)}
 .muted{color:var(--muted);background:var(--muted-bg)}.tag{color:var(--tag);background:var(--tag-bg)}
@@ -1388,7 +1922,7 @@ def _html_cell(c: Cell) -> str:
     if c.url:
         inner = f'<a href="{h.escape(c.url)}" target="_blank" rel="noopener noreferrer">{text}</a>'
     elif c.tone:
-        inner = f'<span class="b {c.tone}">{text}</span>'
+        inner = f'<span class="b {c.tone}{" long" if len(text) > 40 else ""}">{text}</span>'
     else:
         inner = text
     if c.meter is not None:
@@ -1428,6 +1962,8 @@ def report_html(rep: Report) -> str:
                         + "</tbody></table></div>")
         elif sc.empty:
             body.append(f'<p class="note">{h.escape(sc.empty)}</p>')
+        if sc.footer:
+            body.append(f'<p class="note foot">{h.escape(sc.footer)}</p>')
         if sc.level != 2:
             body.append("</section>")
     if open_section:
@@ -1445,8 +1981,8 @@ def report_html(rep: Report) -> str:
     )
 
 
-def render_report(s: RunSummary, releases: list[ModelRelease], fmt: ReportFormat = "markdown") -> str:
-    rep = build_report(s, releases)
+def render_report(s: RunSummary, store: Store, releases: list[ModelRelease], fmt: ReportFormat = "markdown") -> str:
+    rep = build_report(s, store, releases)
     return report_html(rep) if fmt == "html" else report_markdown(rep)
 
 
@@ -1471,6 +2007,8 @@ def main() -> None:
     p.add_argument("--report-format", choices=["markdown", "html"], default=None,
                    help="report: markdown, or a self-contained HTML page "
                    "(default: html if FILE ends in .html/.htm, else markdown)")
+    p.add_argument("--changes-days", type=int, default=30,
+                   help="report: list changes recorded in the last N days (default 30)")
     p.add_argument("--report-scope", choices=["run", "store"], default="run",
                    help="report: models touched by this run (default) or every tracked model")
     p.add_argument("--serve", action="store_true", help="Run as an A2A server instead of a one-off job")
@@ -1494,6 +2032,7 @@ def main() -> None:
         mode=a.mode, query=a.query, months=a.months, chunk_months=a.chunk_months, fields=a.fields,
         models=a.models, stale_days=a.stale_days, batch_size=a.batch_size, include_ideas=not a.no_ideas,
         report=a.report is not None, report_scope=a.report_scope, report_format=fmt,
+        changes_days=a.changes_days,
     )
     summary = asyncio.run(run_request(req, store_path=a.store, model=a.model, max_requests=a.max_requests))
     if a.report == "-" and not a.json:
