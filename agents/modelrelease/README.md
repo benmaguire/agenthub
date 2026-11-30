@@ -27,14 +27,58 @@ Environment variables:
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | yes (or another provider's key with `--model`) | Model calls |
-| `RESEARCH_MODEL` | no | Default model, `anthropic:claude-sonnet-5-5` if unset |
+| `ANTHROPIC_API_KEY` | yes, unless you use another provider or a gateway | Model calls |
+| `RESEARCH_MODEL` | no | Default model, `anthropic:claude-sonnet-5-5` if unset. Can be `gateway:<model id>`. |
+| `MODEL_GATEWAY_URL` | for `gateway:` models | Base URL of an OpenAI-compatible gateway, e.g. `http://localhost:4000/v1` |
+| `MODEL_GATEWAY_API_KEY` | if the gateway needs one | Sent as `Authorization: Bearer ...` |
+| `MODEL_GATEWAY_OUTPUT` | no | `auto` (default), `native`, `tool` or `prompted`; see [Using a gateway](#using-an-openai-compatible-gateway) |
+| `MODEL_GATEWAY_NAME` | no | Name recorded for the gateway in telemetry, `gateway` if unset |
 | `MODEL_STORE` | no | Store path, `model_store.json` if unset |
 | `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` | no | Reddit API for sentiment; web search is used without them |
 | `REDDIT_USER_AGENT` | no | User agent for Reddit requests |
 | `HF_TOKEN` | no | Hugging Face Hub, for higher rate limits |
 
 All examples below assume you are in this directory and run the script with `.venv/bin/python`.
+
+## Choosing a model
+
+`--model` (or `RESEARCH_MODEL`) takes either of:
+
+- a **Pydantic AI model string**: `anthropic:claude-opus-5-5`, `openai:gpt-5.6`, `google:gemini-4-argon` and so on, with that provider's API key set
+- **`gateway:<model id>`**: a model served by your OpenAI-compatible gateway, using the id exactly as the gateway lists it, e.g. `gateway:claude-sonnet-5-5` or `gateway:openai/gpt-5.6`
+
+```bash
+.venv/bin/python model_release_agent.py --mode discover --model anthropic:claude-opus-5-5
+```
+
+Over A2A, a request can choose its own model with the `model` field (see [A2A server](#a2a-server)).
+
+### Using an OpenAI-compatible gateway
+
+Any gateway that serves the OpenAI Chat Completions API works: LiteLLM, OpenRouter, vLLM, agentgateway, Portkey and similar.
+
+```bash
+export MODEL_GATEWAY_URL=http://localhost:4000/v1
+export MODEL_GATEWAY_API_KEY=...            # if your gateway needs one
+
+# see what the gateway serves, ready to paste into --model
+.venv/bin/python model_release_agent.py --list-models
+
+.venv/bin/python model_release_agent.py --mode refresh --fields benchmarks --model gateway:claude-sonnet-5-5
+```
+
+`--gateway-url` overrides `MODEL_GATEWAY_URL` for one run. The API key is only read from the environment, so it doesn't show up in shell history or process lists.
+
+**Structured output.** The agent needs a structured (JSON) answer, and models differ in how they can give one. `--gateway-output` (or `MODEL_GATEWAY_OUTPUT`) chooses how to ask:
+
+| Mode | How | Use when |
+|---|---|---|
+| `auto` (default) | `native` for Claude-family models, `tool` for everything else | Usually right |
+| `native` | JSON schema `response_format` | The gateway and model support structured outputs |
+| `tool` | An output tool the model must call | The model supports forced tool calls (most OpenAI-style models) |
+| `prompted` | The schema goes in the prompt and the reply is parsed | The gateway supports neither of the above |
+
+Claude Sonnet 5.5 and other recent Claude models reject a forced tool call, so they are never sent one, whatever the mode. If a gateway model fails with an error about `tool_choice` or `response_format`, try `--gateway-output prompted`.
 
 ## Modes
 
@@ -143,7 +187,16 @@ Benchmark names are normalised so they can be matched. For example, "SWE-Pro", "
 .venv/bin/python model_release_agent.py --serve --host 127.0.0.1 --port 8000
 ```
 
-The agent card is at `/.well-known/agent-card.json`. Jobs run one at a time, so store writes never overlap. `--store`, `--model` and `--max-requests` apply to every job.
+The agent card is at `/.well-known/agent-card.json`. Jobs run one at a time, so store writes never overlap. `--store`, `--max-requests` and the gateway settings apply to every job. `--model` is the default model, and a request can choose another with its `model` field.
+
+Choosing a model per request is open by default. `--allowed-models` restricts it to glob patterns, and passing the flag with no patterns allows only the default:
+
+```bash
+# default model on the gateway; requests may pick other Claude models on the gateway only
+.venv/bin/python model_release_agent.py --serve --model gateway:claude-sonnet-5-5 --allowed-models 'gateway:claude-*'
+```
+
+A request for a model that isn't allowed fails with the allowed patterns in the reply. A gateway model without `MODEL_GATEWAY_URL` stops the server at startup, not on the first job.
 
 Send a message whose data part, or JSON text, is a `ResearchRequest`. Plain text runs a `discover` job with that text as the query.
 
@@ -155,11 +208,16 @@ Send a message whose data part, or JSON text, is a `ResearchRequest`. Plain text
 {"mode": "rankings", "report": true, "report_scope": "store", "report_format": "html"}
 ```
 
+```json
+{"mode": "discover", "months": 1, "model": "gateway:claude-sonnet-5-5"}
+```
+
 `ResearchRequest` fields:
 
 | Field | Default | Notes |
 |---|---|---|
 | `mode` | `discover` | `full`, `discover`, `refresh`, `rankings` |
+| `model` | server's `--model` | A Pydantic AI model string or `gateway:<model id>`; must match `--allowed-models` if set |
 | `query` | all notable releases | full/discover scope |
 | `months` | 1 | Look-back window (1-60) |
 | `chunk_months` | 3 | full/discover chunk size (1-12) |

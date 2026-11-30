@@ -13,6 +13,15 @@ Credentials (env):
     REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET   optional; web search is the fallback
     HF_TOKEN                                  optional
 
+Models:
+    --model takes a Pydantic AI model string (anthropic:claude-opus-5-5, openai:gpt-5.6, ...)
+    or gateway:<model id> for an OpenAI-compatible gateway (LiteLLM, OpenRouter, vLLM, ...):
+    MODEL_GATEWAY_URL      gateway base URL, e.g. http://localhost:4000/v1 (or --gateway-url)
+    MODEL_GATEWAY_API_KEY  optional bearer token
+    MODEL_GATEWAY_OUTPUT   auto | native | tool | prompted (or --gateway-output)
+    --list-models prints what the gateway serves. A2A requests may set "model" too
+    (restrict with --allowed-models).
+
 Modes:
     full      Research every notable release in the window, with all fields.
     discover  Only models not already in the store. Known ones are skipped.
@@ -76,6 +85,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import fnmatch
+import functools
 import json
 import os
 import re
@@ -86,7 +97,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import httpx
 from pydantic import BaseModel, Field, HttpUrl, ValidationError
@@ -96,6 +107,94 @@ from pydantic_ai.capabilities import WebFetch, WebSearch
 DEFAULT_MODEL = os.getenv("RESEARCH_MODEL", "anthropic:claude-sonnet-5-5")
 DEFAULT_STORE = Path(os.getenv("MODEL_STORE", "model_store.json"))
 DEFAULT_QUERY = "notable AI model releases, open-source and proprietary, LLMs and other modalities"
+
+# --------------------------------------------------------------------------- #
+# Model selection, including OpenAI-compatible gateways
+# --------------------------------------------------------------------------- #
+
+GATEWAY_PREFIX = "gateway:"
+GatewayOutput = Literal["auto", "native", "tool", "prompted"]
+# Model names (after any 'vendor/' prefix) that reject a forced tool_choice, so must not use it.
+_NO_FORCED_TOOL_CHOICE = ("claude", "fable", "mythos")
+
+
+@dataclass(frozen=True)
+class GatewayConfig:
+    """An OpenAI-compatible gateway (LiteLLM, OpenRouter, vLLM, agentgateway, ...) for `gateway:<model>`."""
+
+    base_url: str | None = None
+    api_key: str | None = field(default=None, repr=False)
+    name: str = "gateway"
+    output: GatewayOutput = "auto"
+
+    @classmethod
+    def from_env(cls, **overrides: Any) -> GatewayConfig:
+        """MODEL_GATEWAY_URL / _API_KEY / _NAME / _OUTPUT, with non-None overrides on top."""
+        cfg: dict[str, Any] = {
+            "base_url": os.getenv("MODEL_GATEWAY_URL"),
+            "api_key": os.getenv("MODEL_GATEWAY_API_KEY"),
+            "name": os.getenv("MODEL_GATEWAY_NAME", "gateway"),
+            "output": os.getenv("MODEL_GATEWAY_OUTPUT", "auto"),
+        }
+        cfg.update({k: v for k, v in overrides.items() if v is not None})
+        if cfg["output"] not in get_args(GatewayOutput):
+            raise ValueError(f"Gateway output mode must be one of {get_args(GatewayOutput)}, not {cfg['output']!r}")
+        return cls(**cfg)
+
+
+def gateway_output_mode(model_name: str, output: GatewayOutput) -> str:
+    """How structured output is requested. 'auto' uses native JSON schema output for models that
+    reject a forced tool call (Claude), and Pydantic AI's default output tool for everything else."""
+    if output != "auto":
+        return output
+    base = model_name.rsplit("/", 1)[-1].lower()
+    return "native" if base.startswith(_NO_FORCED_TOOL_CHOICE) else "tool"
+
+
+@functools.lru_cache(maxsize=32)
+def _gateway_model(name: str, gw: GatewayConfig) -> Any:
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.profiles import ModelProfile
+    from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+    mode = gateway_output_mode(name, gw.output)
+    profile = ModelProfile(default_structured_output_mode=mode)  # type: ignore[typeddict-item]
+    if mode == "native":
+        profile["supports_json_schema_output"] = True
+    if name.rsplit("/", 1)[-1].lower().startswith(_NO_FORCED_TOOL_CHOICE):
+        profile["supports_forced_tool_choice"] = False
+    provider = OpenAICompatibleProvider(gw.name, base_url=gw.base_url, api_key=gw.api_key, profile=profile)
+    return OpenAIChatModel(name, provider=provider)
+
+
+def resolve_model(spec: Any = None, gateway: GatewayConfig | None = None) -> Any:
+    """'gateway:<model id>' -> that model on the OpenAI-compatible gateway. Anything else (a Pydantic AI
+    model string such as 'anthropic:claude-opus-5-5', or a Model object) is passed through unchanged."""
+    spec = spec or DEFAULT_MODEL
+    if not isinstance(spec, str) or not spec.startswith(GATEWAY_PREFIX):
+        return spec
+    name = spec[len(GATEWAY_PREFIX):].strip()
+    gw = gateway or GatewayConfig.from_env()
+    if not name:
+        raise ValueError(f"'{spec}' names no model; use {GATEWAY_PREFIX}<model id as the gateway lists it>")
+    if not gw.base_url:
+        raise ValueError(f"'{spec}' needs a gateway URL: set MODEL_GATEWAY_URL or pass --gateway-url")
+    return _gateway_model(name, gw)
+
+
+def model_label(spec: Any) -> str:
+    spec = spec or DEFAULT_MODEL
+    return spec if isinstance(spec, str) else f"{type(spec).__name__}:{getattr(spec, 'model_name', '?')}"
+
+
+def list_gateway_models(gw: GatewayConfig) -> list[str]:
+    """Model ids the gateway serves (GET {base_url}/models), for use as gateway:<id>."""
+    if not gw.base_url:
+        raise ValueError("Set MODEL_GATEWAY_URL or pass --gateway-url")
+    headers = {"Authorization": f"Bearer {gw.api_key}"} if gw.api_key else {}
+    r = httpx.get(gw.base_url.rstrip("/") + "/models", headers=headers, timeout=20)
+    r.raise_for_status()
+    return sorted(m["id"] for m in r.json().get("data", []) if "id" in m)
 
 RefreshField = Literal["sentiment", "benchmarks", "rankings"]
 Category = Literal[
@@ -248,6 +347,11 @@ class ResearchRequest(BaseModel):
     """One job. Used by the CLI and as the A2A message payload."""
 
     mode: Literal["full", "discover", "refresh", "rankings"] = "discover"
+    model: str | None = Field(
+        default=None,
+        description="Model for this job: a Pydantic AI model string such as 'anthropic:claude-opus-5-5', or "
+        "'gateway:<model id>' for the configured OpenAI-compatible gateway. Defaults to the server's model.",
+    )
     query: str = Field(default=DEFAULT_QUERY, description="Scope of the research (full/discover)")
     months: int = Field(default=1, ge=1, le=60, description="Look back this many months from today")
     chunk_months: int = Field(
@@ -319,6 +423,7 @@ class ChangeEntry(BaseModel):
 
 class RunSummary(BaseModel):
     request: ResearchRequest
+    model: str = Field(default="", description="Model the job ran with")
     ran_on: date
     window_start: date
     new_models: list[str] = Field(default_factory=list)
@@ -1270,15 +1375,22 @@ async def run_request(
     *,
     store_path: Path = DEFAULT_STORE,
     model: Any = None,
+    gateway: GatewayConfig | None = None,
     max_requests: int | None = None,
     http: httpx.AsyncClient | None = None,
     today: date | None = None,
 ) -> RunSummary:
-    """Run one job against the store. The store is saved after every agent run."""
+    """Run one job against the store. The store is saved after every agent run.
+
+    The model is req.model if set, else `model`, else DEFAULT_MODEL; see resolve_model."""
     today = today or date.today()
+    spec = req.model or model
+    if req.mode != "rankings":
+        model = resolve_model(spec, gateway)  # fail before any work if the model can't be built
     store = Store.load(store_path)
     start = months_ago(today, req.months)
-    summary = RunSummary(request=req, ran_on=today, window_start=start)
+    summary = RunSummary(request=req, model=model_label(spec) if req.mode != "rankings" else "",
+                         ran_on=today, window_start=start)
     touched: dict[str, None] = {}
     own_http = http is None
     http = http or httpx.AsyncClient(
@@ -1387,9 +1499,17 @@ def parse_a2a_message(parts: list[dict[str, Any]]) -> ResearchRequest:
 
 
 def build_a2a_app(
-    *, store_path: Path = DEFAULT_STORE, model: Any = None, url: str = "http://localhost:8000", **run_kwargs: Any
+    *,
+    store_path: Path = DEFAULT_STORE,
+    model: Any = None,
+    allowed_models: list[str] | None = None,
+    url: str = "http://localhost:8000",
+    **run_kwargs: Any,
 ):
-    """ASGI app speaking A2A. Jobs run one at a time, so store writes never overlap."""
+    """ASGI app speaking A2A. Jobs run one at a time, so store writes never overlap.
+
+    A request may pick its own model (ResearchRequest.model) if it matches one of `allowed_models`
+    (fnmatch patterns, e.g. 'gateway:*'). None allows any model; [] allows only the server default."""
     from fasta2a import FastA2A, Skill, Worker
     from fasta2a.broker import InMemoryBroker
     from fasta2a.schema import Artifact, Message, Part
@@ -1412,6 +1532,14 @@ def build_a2a_app(
             except (ValidationError, ValueError) as e:
                 # A bad request is the caller's error: fail with a reason it can act on.
                 msg = f"Invalid ResearchRequest: {e}. Schema: {json.dumps(ResearchRequest.model_json_schema())}"
+                await self.storage.update_task(task["id"], state="failed", new_messages=reply(msg))
+                return
+            if req.model and allowed_models is not None and not any(
+                fnmatch.fnmatchcase(req.model, pat) for pat in allowed_models
+            ):
+                msg = (f"Model {req.model!r} is not allowed on this server. Allowed: "
+                       f"{', '.join(allowed_models) or 'only the default'}; omit 'model' to use the default "
+                       f"({model_label(model)}).")
                 await self.storage.update_task(task["id"], state="failed", new_messages=reply(msg))
                 return
             try:
@@ -1528,7 +1656,8 @@ def build_a2a_app(
 def summary_line(s: RunSummary) -> str:
     return (
         f"{s.request.mode} run on {s.ran_on} (since {s.window_start}): {len(s.new_models)} new, "
-        f"{len(s.updated_models)} updated; {s.usage.requests} model requests, "
+        f"{len(s.updated_models)} updated; {s.usage.requests} model requests"
+        f"{f' to {s.model}' if s.model else ''}, "
         f"{s.usage.input_tokens:,} input / {s.usage.output_tokens:,} output tokens."
     )
 
@@ -1999,7 +2128,18 @@ def main() -> None:
     p.add_argument("--batch-size", type=int, default=5, help="refresh: models per agent run")
     p.add_argument("--no-ideas", action="store_true", help="full/discover: skip model ideas")
     p.add_argument("--store", type=Path, default=DEFAULT_STORE, help="JSON store path")
-    p.add_argument("--model", default=None, help=f"Pydantic AI model string (default {DEFAULT_MODEL})")
+    p.add_argument("--model", default=None,
+                   help=f"Pydantic AI model string, or gateway:<model id> for the OpenAI-compatible gateway "
+                   f"(default {DEFAULT_MODEL})")
+    p.add_argument("--gateway-url", default=None,
+                   help="OpenAI-compatible gateway base URL, e.g. http://localhost:4000/v1 (env MODEL_GATEWAY_URL); "
+                   "the API key is read from MODEL_GATEWAY_API_KEY")
+    p.add_argument("--gateway-output", choices=list(get_args(GatewayOutput)), default=None,
+                   help="gateway: how structured output is requested (env MODEL_GATEWAY_OUTPUT, default auto)")
+    p.add_argument("--list-models", action="store_true", help="List the models the gateway serves, then exit")
+    p.add_argument("--allowed-models", nargs="*", default=None, metavar="PATTERN",
+                   help="--serve: models A2A requests may choose, as glob patterns (e.g. 'gateway:*'). "
+                   "Default: any. Pass the flag with no patterns to allow only the default.")
     p.add_argument("--max-requests", type=int, default=None, help="Cap on model round-trips per agent run")
     p.add_argument("--json", action="store_true", help="Emit the RunSummary as JSON")
     p.add_argument("--report", nargs="?", const="-", metavar="FILE",
@@ -2015,12 +2155,28 @@ def main() -> None:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     a = p.parse_args()
+    try:
+        gateway = GatewayConfig.from_env(base_url=a.gateway_url, output=a.gateway_output)
+    except ValueError as e:
+        p.error(str(e))
+
+    if a.list_models:
+        try:
+            print("\n".join(f"{GATEWAY_PREFIX}{m}" for m in list_gateway_models(gateway)))
+        except (ValueError, httpx.HTTPError) as e:
+            sys.exit(f"Could not list gateway models: {e}")
+        return
 
     if a.serve:
         import uvicorn
 
+        try:
+            resolve_model(a.model, gateway)  # fail at startup, not on the first job
+        except ValueError as e:
+            p.error(str(e))
         app = build_a2a_app(
-            store_path=a.store, model=a.model, url=f"http://{a.host}:{a.port}", max_requests=a.max_requests
+            store_path=a.store, model=a.model, allowed_models=a.allowed_models, url=f"http://{a.host}:{a.port}",
+            gateway=gateway, max_requests=a.max_requests,
         )
         uvicorn.run(app, host=a.host, port=a.port)
         return
@@ -2034,7 +2190,13 @@ def main() -> None:
         report=a.report is not None, report_scope=a.report_scope, report_format=fmt,
         changes_days=a.changes_days,
     )
-    summary = asyncio.run(run_request(req, store_path=a.store, model=a.model, max_requests=a.max_requests))
+    if req.mode != "rankings":
+        try:
+            resolve_model(a.model, gateway)
+        except ValueError as e:
+            p.error(str(e))
+    summary = asyncio.run(run_request(req, store_path=a.store, model=a.model, gateway=gateway,
+                                      max_requests=a.max_requests))
     if a.report == "-" and not a.json:
         print(summary.report_content, end="")
         return
